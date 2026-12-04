@@ -161,6 +161,97 @@ function readBlockDocument(md: string): BlockDocument {
   return { ...split, keys: split.blocks.map((block) => blockIdentity(block.text)) };
 }
 
+const MAX_QUOTE_MERGE_DEPTH = 32;
+
+function quoteMarkerPattern(depth: number): RegExp {
+  return new RegExp(`^(?:> ?){${depth}}`);
+}
+
+function quoteBlankLine(depth: number): string {
+  return new Array<string>(depth).fill('>').join(' ');
+}
+
+interface QuoteLine {
+  readonly rawStart: number;
+  readonly markerLength: number;
+  readonly interiorStart: number;
+}
+
+interface QuoteLines {
+  readonly lines: readonly QuoteLine[];
+  readonly interior: string;
+}
+
+function stripQuoteMarkers(text: string, depth: number): QuoteLines | null {
+  const marker = quoteMarkerPattern(depth);
+  const lines: QuoteLine[] = [];
+  let interior = '';
+  let rawStart = 0;
+  while (rawStart < text.length) {
+    const newline = text.indexOf('\n', rawStart);
+    const rawEnd = newline === -1 ? text.length : newline + 1;
+    const line = text.slice(rawStart, rawEnd);
+    const match = marker.exec(line);
+    if (!match) return null;
+    lines.push({ rawStart, markerLength: match[0].length, interiorStart: interior.length });
+    interior += line.slice(match[0].length);
+    rawStart = rawEnd;
+  }
+  return lines.length === 0 ? null : { lines, interior };
+}
+
+function readQuoteInterior(text: string, depth: number): BlockDocument | null {
+  const quote = stripQuoteMarkers(text, depth);
+  if (!quote) return null;
+  const { lines } = quote;
+  let line = 0;
+  const lineHolding = (interiorOffset: number): QuoteLine => {
+    while (line + 1 < lines.length && lines[line + 1].interiorStart <= interiorOffset) line++;
+    return lines[line];
+  };
+  const blocks: MarkdownBlock[] = [];
+  const keys: string[] = [];
+  let interiorCursor = 0;
+  let rawCursor = 0;
+  for (const block of splitMarkdownDocument(quote.interior).blocks) {
+    const interiorStart = interiorCursor + block.separator.length;
+    const interiorEnd = interiorStart + block.text.length;
+    const rawStart = lineHolding(interiorStart).rawStart;
+    const last = lineHolding(interiorEnd - 1);
+    const rawEnd = last.rawStart + last.markerLength + (interiorEnd - last.interiorStart);
+    blocks.push({ separator: text.slice(rawCursor, rawStart), text: text.slice(rawStart, rawEnd) });
+    keys.push(blockIdentity(block.text));
+    interiorCursor = interiorEnd;
+    rawCursor = rawEnd;
+  }
+  return { blocks, keys, trailing: text.slice(rawCursor) };
+}
+
+interface BlockVersions<T> {
+  readonly base: T;
+  readonly ours: T;
+  readonly theirs: T;
+}
+
+function exceedsLcsCells(a: BlockDocument, b: BlockDocument): boolean {
+  return (a.blocks.length + 1) * (b.blocks.length + 1) > MAX_LCS_CELLS;
+}
+
+function readQuoteInteriors(
+  texts: BlockVersions<string>,
+  depth: number,
+): BlockVersions<BlockDocument> | null {
+  if (depth > MAX_QUOTE_MERGE_DEPTH) return null;
+  const base = readQuoteInterior(texts.base, depth);
+  if (!base || base.blocks.length === 0) return null;
+  const ours = readQuoteInterior(texts.ours, depth);
+  const theirs = readQuoteInterior(texts.theirs, depth);
+  if (!ours || !theirs) return null;
+  if (exceedsLcsCells(base, ours) || exceedsLcsCells(base, theirs) || exceedsLcsCells(ours, theirs))
+    return null;
+  return { base, ours, theirs };
+}
+
 type LineEndingConvention = 'crlf' | 'lf' | 'mixed' | 'none';
 
 function lineEndingConvention(text: string): LineEndingConvention {
@@ -225,14 +316,18 @@ export function reconcile(input: ReconcileInput): ReconcileOutcome {
   const ourDoc = readBlockDocument(ours);
   const theirDoc = readBlockDocument(theirs);
 
-  if (
-    (baseDoc.blocks.length + 1) * (ourDoc.blocks.length + 1) > MAX_LCS_CELLS ||
-    (baseDoc.blocks.length + 1) * (theirDoc.blocks.length + 1) > MAX_LCS_CELLS
-  ) {
+  if (exceedsLcsCells(baseDoc, ourDoc) || exceedsLcsCells(baseDoc, theirDoc)) {
     return { kind: 'refused', reason: 'too-large' };
   }
 
-  const merge = mergeBlocks(baseDoc, ourDoc, theirDoc, mergeOutputLineEnding(base, ours, theirs));
+  const merge = mergeBlocks(
+    { base: baseDoc, ours: ourDoc, theirs: theirDoc },
+    {
+      quoteDepth: 0,
+      defaultSeparator: baseDoc.trailing.startsWith('\r\n') ? '\r\n\r\n' : '\n\n',
+      outputLineEnding: mergeOutputLineEnding(base, ours, theirs),
+    },
+  );
 
   const verdict = verifyMergeOutput({
     base,
@@ -304,14 +399,41 @@ function firstInterBlockSeparator(docs: readonly BlockDocument[], fallback: stri
   return fallback;
 }
 
+interface MergeScope {
+  readonly quoteDepth: number;
+  readonly defaultSeparator: string;
+  readonly outputLineEnding: LineEnding | null;
+}
+
+function mergeQuoteInterior(
+  texts: BlockVersions<string>,
+  depth: number,
+  lineBreak: LineEnding,
+): BlockMerge | null {
+  const interiors = readQuoteInteriors(texts, depth);
+  if (!interiors) return null;
+  const merge = mergeBlocks(interiors, {
+    quoteDepth: depth,
+    defaultSeparator: `${lineBreak}${quoteBlankLine(depth)}${lineBreak}`,
+    outputLineEnding: null,
+  });
+  if (merge.mergedBlocks === 0 || merge.dedupSkipped) return null;
+  const faithful = isFaithfulQuoteMerge(texts, merge.newContent, {
+    quoteDepth: depth,
+    pairIdentical: true,
+    expectBytes: (raw) => raw,
+  });
+  return faithful ? merge : null;
+}
+
 function mergeBlocks(
-  base: BlockDocument,
-  ours: BlockDocument,
-  theirs: BlockDocument,
-  outputLineEnding: LineEnding | null,
+  { base, ours, theirs }: BlockVersions<BlockDocument>,
+  scope: MergeScope,
 ): BlockMerge {
   const ourEdits = computeEditOps(base.keys, ours.keys);
   const theirEdits = computeEditOps(base.keys, theirs.keys);
+  const fallbackSeparator = firstInterBlockSeparator([base, ours, theirs], scope.defaultSeparator);
+  const lineBreak: LineEnding = fallbackSeparator.startsWith('\r\n') ? '\r\n' : '\n';
 
   const emitted: EmittedBlock[] = [];
   const kept: KeptBlockPair[] = [];
@@ -344,10 +466,21 @@ function mergeBlocks(
     } else if (theirOp.action === 'keep') {
       if (ourText !== null) anchored(ourText);
     } else {
-      const ourKey = ourText === null ? null : blockIdentity(ourText);
-      const theirKey = theirText === null ? null : blockIdentity(theirText);
-      if (ourText !== null) anchored(ourText);
-      if (ourKey !== theirKey) {
+      const ourKey = ourOp.action === 'modify' ? ours.keys[ourOp.editIndex] : null;
+      const theirKey = theirOp.action === 'modify' ? theirs.keys[theirOp.editIndex] : null;
+      const quote =
+        ourText !== null && theirText !== null && ourKey !== theirKey
+          ? mergeQuoteInterior(
+              { base: base.blocks[i].text, ours: ourText, theirs: theirText },
+              scope.quoteDepth + 1,
+              lineBreak,
+            )
+          : null;
+      if (quote) {
+        anchored(quote.newContent);
+        for (const pair of quote.kept) kept.push({ ...pair, blockIndex: i });
+      } else if (ourText !== null) anchored(ourText);
+      if (!quote && ourKey !== theirKey) {
         let landed: KeptBlockPair['landed'] = 'ours';
         if (theirText !== null) {
           if (ourText === null) {
@@ -386,10 +519,6 @@ function mergeBlocks(
     theirs.blocks[0]?.separator ?? '',
   );
   const trailing = pickThreeWay(base.trailing, ours.trailing, theirs.trailing);
-  const fallbackSeparator = firstInterBlockSeparator(
-    [base, ours, theirs],
-    base.trailing.startsWith('\r\n') ? '\r\n\r\n' : '\n\n',
-  );
 
   let assembled = '';
   if (emitted.length > 0) {
@@ -401,7 +530,9 @@ function mergeBlocks(
   }
 
   return {
-    newContent: outputLineEnding ? spellLineEndings(assembled, outputLineEnding) : assembled,
+    newContent: scope.outputLineEnding
+      ? spellLineEndings(assembled, scope.outputLineEnding)
+      : assembled,
     mergedBlocks: emitted.length,
     kept,
     dedupSkipped,
@@ -576,7 +707,13 @@ interface Occurrence {
   readonly sources: readonly BlockSource[];
   readonly side: MergeSide;
   readonly sideBlockIndex: number;
-  consumed: boolean;
+  claimedBy: number | null;
+}
+
+interface SideOccurrences {
+  readonly byKey: ReadonlyMap<string, Occurrence[]>;
+  readonly ofOurs: ReadonlyMap<number, Occurrence>;
+  readonly ofTheirs: ReadonlyMap<number, Occurrence>;
 }
 
 function alignToBase(baseKeys: readonly string[], sideKeys: readonly string[]): SideAlignment {
@@ -625,9 +762,14 @@ function collectOccurrences(
   theirAlignment: SideAlignment,
   pairIdentical: boolean,
   expectBytes: (raw: string) => string,
-): Map<string, Occurrence[]> {
+): SideOccurrences {
   const occurrences = new Map<string, Occurrence[]>();
+  const ofOurs = new Map<number, Occurrence>();
+  const ofTheirs = new Map<number, Occurrence>();
   const add = (occurrence: Occurrence): void => {
+    for (const source of occurrence.sources) {
+      (source.document === 'ours' ? ofOurs : ofTheirs).set(source.index, occurrence);
+    }
     const bucket = occurrences.get(occurrence.key);
     if (bucket) bucket.push(occurrence);
     else occurrences.set(occurrence.key, [occurrence]);
@@ -655,7 +797,7 @@ function collectOccurrences(
             ],
       side: 'ours',
       sideBlockIndex: oi,
-      consumed: false,
+      claimedBy: null,
     });
   }
   for (const ti of theirAlignment.unmatched) {
@@ -666,10 +808,57 @@ function collectOccurrences(
       sources: [{ document: 'theirs', index: ti }],
       side: 'theirs',
       sideBlockIndex: ti,
-      consumed: false,
+      claimedBy: null,
     });
   }
-  return occurrences;
+  return { byKey: occurrences, ofOurs, ofTheirs };
+}
+
+interface BothModifiedBlock {
+  readonly baseIndex: number;
+  readonly ourIndex: number;
+  readonly theirIndex: number;
+}
+
+function blocksBothSidesModified({
+  base,
+  ours,
+  theirs,
+}: BlockVersions<BlockDocument>): BothModifiedBlock[] {
+  const ourOps = computeEditOps(base.keys, ours.keys).blockOps;
+  const theirOps = computeEditOps(base.keys, theirs.keys).blockOps;
+  const modified: BothModifiedBlock[] = [];
+  for (let baseIndex = 0; baseIndex < base.blocks.length; baseIndex++) {
+    const ourOp = ourOps[baseIndex];
+    const theirOp = theirOps[baseIndex];
+    if (ourOp.action !== 'modify' || theirOp.action !== 'modify') continue;
+    if (ours.keys[ourOp.editIndex] === theirs.keys[theirOp.editIndex]) continue;
+    modified.push({ baseIndex, ourIndex: ourOp.editIndex, theirIndex: theirOp.editIndex });
+  }
+  return modified;
+}
+
+interface ByteCheckScope {
+  readonly quoteDepth: number;
+  readonly pairIdentical: boolean;
+  readonly expectBytes: (raw: string) => string;
+}
+
+interface ByteCheck {
+  readonly failure: MergeCheckFailure | null;
+  readonly sources: readonly (readonly BlockSource[])[];
+}
+
+function isFaithfulQuoteMerge(
+  texts: BlockVersions<string>,
+  outputText: string,
+  scope: ByteCheckScope,
+): boolean {
+  const interiors = readQuoteInteriors(texts, scope.quoteDepth);
+  if (!interiors) return false;
+  const output = readQuoteInterior(outputText, scope.quoteDepth);
+  if (!output) return false;
+  return checkBlockBytes({ ...interiors, output }, scope).failure === null;
 }
 
 export function checkMergeOutput(input: MergeCheckInput): MergeCheckFailure | null {
@@ -682,12 +871,34 @@ function failed(failure: MergeCheckFailure): MergeVerdict {
 
 function verifyMergeOutput(input: MergeCheckInput): MergeVerdict {
   const outputLineEnding = mergeOutputLineEnding(input.base, input.ours, input.theirs);
-  const expectBytes = (raw: string): string =>
-    outputLineEnding ? spellLineEndings(raw, outputLineEnding) : raw;
-  const base = readBlockDocument(input.base);
-  const ours = readBlockDocument(input.ours);
-  const theirs = readBlockDocument(input.theirs);
-  const output = readBlockDocument(input.newContent);
+  const bytes = checkBlockBytes(
+    {
+      base: readBlockDocument(input.base),
+      ours: readBlockDocument(input.ours),
+      theirs: readBlockDocument(input.theirs),
+      output: readBlockDocument(input.newContent),
+    },
+    {
+      quoteDepth: 0,
+      pairIdentical: !input.dedupSkipped,
+      expectBytes: (raw) => (outputLineEnding ? spellLineEndings(raw, outputLineEnding) : raw),
+    },
+  );
+  if (bytes.failure) return failed(bytes.failure);
+
+  return checkConstructs(
+    { base: input.base, ours: input.ours, theirs: input.theirs, output: input.newContent },
+    bytes.sources,
+  );
+}
+
+function checkBlockBytes(
+  { base, ours, theirs, output }: BlockVersions<BlockDocument> & { readonly output: BlockDocument },
+  scope: ByteCheckScope,
+): ByteCheck {
+  const { expectBytes } = scope;
+  const sources = new Array<readonly BlockSource[]>(output.blocks.length).fill([]);
+  const refused = (failure: MergeCheckFailure): ByteCheck => ({ failure, sources });
   const ourAlignment = alignToBase(base.keys, ours.keys);
   const theirAlignment = alignToBase(base.keys, theirs.keys);
 
@@ -697,7 +908,6 @@ function verifyMergeOutput(input: MergeCheckInput): MergeVerdict {
       untouched.push(bi);
   }
 
-  const sources = new Array<readonly BlockSource[]>(output.blocks.length).fill([]);
   const rest: number[] = [];
   let nextUntouched = 0;
   for (let k = 0; k < output.blocks.length; k++) {
@@ -707,7 +917,7 @@ function verifyMergeOutput(input: MergeCheckInput): MergeVerdict {
       continue;
     }
     if (output.blocks[k].text !== expectBytes(base.blocks[bi].text)) {
-      return failed({ check: 'untouched-verbatim', baseBlockIndex: bi });
+      return refused({ check: 'untouched-verbatim', baseBlockIndex: bi });
     }
     sources[k] = [
       { document: 'base', index: bi },
@@ -717,7 +927,7 @@ function verifyMergeOutput(input: MergeCheckInput): MergeVerdict {
     nextUntouched++;
   }
   if (nextUntouched < untouched.length) {
-    return failed({ check: 'untouched-verbatim', baseBlockIndex: untouched[nextUntouched] });
+    return refused({ check: 'untouched-verbatim', baseBlockIndex: untouched[nextUntouched] });
   }
 
   const occurrences = collectOccurrences(
@@ -725,14 +935,14 @@ function verifyMergeOutput(input: MergeCheckInput): MergeVerdict {
     ourAlignment,
     theirs,
     theirAlignment,
-    !input.dedupSkipped,
+    scope.pairIdentical,
     expectBytes,
   );
 
   const unclaimed: number[] = [];
   for (const k of rest) {
-    const candidates = (occurrences.get(output.keys[k]) ?? []).filter(
-      (occurrence) => !occurrence.consumed,
+    const candidates = (occurrences.byKey.get(output.keys[k]) ?? []).filter(
+      (occurrence) => occurrence.claimedBy === null,
     );
     if (candidates.length === 0) {
       unclaimed.push(k);
@@ -741,20 +951,51 @@ function verifyMergeOutput(input: MergeCheckInput): MergeVerdict {
     const bytes = output.blocks[k].text;
     const exact = candidates.find((c) => c.expected.includes(bytes));
     if (!exact) {
-      return failed({
+      return refused({
         check: 'side-bytes',
         side: candidates[0].side,
         sideBlockIndex: candidates[0].sideBlockIndex,
       });
     }
-    exact.consumed = true;
+    exact.claimedBy = k;
     sources[k] = exact.sources;
   }
 
-  for (const bucket of occurrences.values()) {
-    const missing = bucket.find((occurrence) => !occurrence.consumed);
+  const anyUnclaimed = [...occurrences.byKey.values()].some((bucket) =>
+    bucket.some((occurrence) => occurrence.claimedBy === null),
+  );
+  const mergeCandidates = anyUnclaimed ? blocksBothSidesModified({ base, ours, theirs }) : [];
+  for (const block of mergeCandidates) {
+    const ourOccurrence = occurrences.ofOurs.get(block.ourIndex);
+    const theirOccurrence = occurrences.ofTheirs.get(block.theirIndex);
+    if (!ourOccurrence || !theirOccurrence || ourOccurrence === theirOccurrence) continue;
+    if (ourOccurrence.claimedBy !== null && theirOccurrence.claimedBy !== null) continue;
+    const k = ourOccurrence.claimedBy ?? theirOccurrence.claimedBy ?? unclaimed[0];
+    if (k === undefined) continue;
+    const faithful = isFaithfulQuoteMerge(
+      {
+        base: base.blocks[block.baseIndex].text,
+        ours: ours.blocks[block.ourIndex].text,
+        theirs: theirs.blocks[block.theirIndex].text,
+      },
+      output.blocks[k].text,
+      { ...scope, quoteDepth: scope.quoteDepth + 1 },
+    );
+    if (!faithful) continue;
+    if (unclaimed[0] === k) unclaimed.shift();
+    ourOccurrence.claimedBy = k;
+    theirOccurrence.claimedBy = k;
+    sources[k] = [
+      { document: 'base', index: block.baseIndex },
+      { document: 'ours', index: block.ourIndex },
+      { document: 'theirs', index: block.theirIndex },
+    ];
+  }
+
+  for (const bucket of occurrences.byKey.values()) {
+    const missing = bucket.find((occurrence) => occurrence.claimedBy === null);
     if (missing) {
-      return failed({
+      return refused({
         check: 'side-bytes',
         side: missing.side,
         sideBlockIndex: missing.sideBlockIndex,
@@ -762,13 +1003,9 @@ function verifyMergeOutput(input: MergeCheckInput): MergeVerdict {
     }
   }
   if (unclaimed.length > 0) {
-    return failed({ check: 'single-occurrence', outputBlockIndex: unclaimed[0] });
+    return refused({ check: 'single-occurrence', outputBlockIndex: unclaimed[0] });
   }
-
-  return checkConstructs(
-    { base: input.base, ours: input.ours, theirs: input.theirs, output: input.newContent },
-    sources,
-  );
+  return { failure: null, sources };
 }
 
 interface RootSpan {
